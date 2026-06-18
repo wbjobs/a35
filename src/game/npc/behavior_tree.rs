@@ -6,6 +6,7 @@ use crate::game::map::{GridMap, Position};
 use crate::game::pathfinding::get_next_step;
 use crate::game::player::Player;
 use crate::game::pathfinding_pool::PathRequest;
+use crate::game::blackboard::SuspiciousPoint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeStatus {
@@ -18,6 +19,7 @@ pub enum NodeStatus {
 pub enum BehaviorType {
     Idle,
     Patrol,
+    Cautious,
     Chase,
     Flank,
     Investigate,
@@ -29,6 +31,7 @@ impl BehaviorType {
         match self {
             BehaviorType::Idle => "原地待命",
             BehaviorType::Patrol => "巡逻中",
+            BehaviorType::Cautious => "谨慎巡逻",
             BehaviorType::Chase => "正面追击",
             BehaviorType::Flank => "战术包抄",
             BehaviorType::Investigate => "调查可疑点",
@@ -41,6 +44,14 @@ impl BehaviorType {
 pub struct PendingPathRequest {
     pub request_id: Uuid,
     pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlackboardReport {
+    pub position: Position,
+    pub discovered_by: Uuid,
+    pub intensity: f32,
+    pub remaining_secs: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +69,9 @@ pub struct BehaviorContext {
     pub path_requests: Vec<PathRequest>,
     pub cached_paths: HashMap<String, Vec<Position>>,
     pub current_timestamp: u64,
+    pub near_suspicious_point: bool,
+    pub nearest_suspicious_position: Option<Position>,
+    pub blackboard_reports: Vec<BlackboardReport>,
 }
 
 impl BehaviorContext {
@@ -76,11 +90,37 @@ impl BehaviorContext {
             path_requests: Vec::new(),
             cached_paths: HashMap::new(),
             current_timestamp: 0,
+            near_suspicious_point: false,
+            nearest_suspicious_position: None,
+            blackboard_reports: Vec::new(),
         }
     }
 
     pub fn set_timestamp(&mut self, ts: u64) {
         self.current_timestamp = ts;
+    }
+
+    pub fn set_blackboard_data(&mut self, points: &[&SuspiciousPoint], tick_rate_hz: f32) {
+        self.near_suspicious_point = !points.is_empty();
+        self.nearest_suspicious_position = points
+            .iter()
+            .min_by(|a, b| {
+                a.position
+                    .distance_to(&self.npc_position)
+                    .partial_cmp(&b.position.distance_to(&self.npc_position))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|p| p.position);
+
+        self.blackboard_reports = points
+            .iter()
+            .map(|p| BlackboardReport {
+                position: p.position,
+                discovered_by: p.discovered_by,
+                intensity: p.decayed_intensity(self.current_timestamp, tick_rate_hz),
+                remaining_secs: p.remaining_secs(self.current_timestamp, tick_rate_hz),
+            })
+            .collect();
     }
 
     pub fn cache_key_normal(start: &Position, goal: &Position) -> String {
@@ -92,10 +132,6 @@ impl BehaviorContext {
             "f_{}_{}_{}_{}_{}_{}",
             npc.x, npc.y, player.x, player.y, ally.x, ally.y
         )
-    }
-
-    pub fn get_cached_path(&self, key: &str) -> Option<&Vec<Position>> {
-        self.cached_paths.get(key)
     }
 
     pub fn store_cached_path(&mut self, key: String, path: Vec<Position>) {
@@ -160,18 +196,6 @@ impl BehaviorContext {
 
     pub fn take_path_requests(&mut self) -> Vec<PathRequest> {
         std::mem::take(&mut self.path_requests)
-    }
-
-    pub fn find_closest_player(&self) -> Option<&Player> {
-        self.players
-            .iter()
-            .filter(|p| p.is_alive)
-            .min_by(|a, b| {
-                a.position
-                    .distance_to(&self.npc_position)
-                    .partial_cmp(&b.position.distance_to(&self.npc_position))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
     }
 
     pub fn has_nearby_allies(&self, count: usize) -> bool {
@@ -453,6 +477,28 @@ impl BehaviorNode for HasAlliesNearbyCondition {
     }
 }
 
+pub struct IsNearSuspiciousPointCondition;
+
+impl IsNearSuspiciousPointCondition {
+    pub fn new() -> Box<Self> {
+        Box::new(Self)
+    }
+}
+
+impl BehaviorNode for IsNearSuspiciousPointCondition {
+    fn tick(&mut self, context: &mut BehaviorContext) -> NodeStatus {
+        if context.near_suspicious_point {
+            NodeStatus::Success
+        } else {
+            NodeStatus::Failure
+        }
+    }
+
+    fn get_type(&self) -> BehaviorType {
+        BehaviorType::Idle
+    }
+}
+
 pub struct AssignFlankRoleAction {
     assigned: bool,
 }
@@ -529,72 +575,6 @@ impl BehaviorNode for IsFlankerCondition {
 
     fn get_type(&self) -> BehaviorType {
         BehaviorType::Idle
-    }
-}
-
-pub struct MoveToTargetAction {
-    target: Option<Position>,
-    path: Vec<Position>,
-    last_cache_key: Option<String>,
-}
-
-impl MoveToTargetAction {
-    pub fn new() -> Box<Self> {
-        Box::new(Self {
-            target: None,
-            path: Vec::new(),
-            last_cache_key: None,
-        })
-    }
-
-    pub fn set_target(&mut self, target: Position) {
-        self.target = Some(target);
-        self.path.clear();
-        self.last_cache_key = None;
-    }
-}
-
-impl BehaviorNode for MoveToTargetAction {
-    fn tick(&mut self, context: &mut BehaviorContext) -> NodeStatus {
-        let target = match self.target {
-            Some(t) => t,
-            None => return NodeStatus::Failure,
-        };
-
-        if context.npc_position == target {
-            return NodeStatus::Success;
-        }
-
-        let cache_key = BehaviorContext::cache_key_normal(&context.npc_position, &target);
-        let need_repath = self.last_cache_key.as_ref() != Some(&cache_key) || self.path.is_empty();
-
-        if need_repath {
-            if let Some(cached_path) = context.request_normal_path(context.npc_position, target) {
-                self.path = cached_path;
-                self.last_cache_key = Some(cache_key);
-            } else {
-                return NodeStatus::Running;
-            }
-        }
-
-        context.current_path = self.path.clone();
-
-        if let Some(next_step) = get_next_step(&self.path, &context.npc_position) {
-            context.npc_position = next_step;
-            NodeStatus::Running
-        } else {
-            NodeStatus::Success
-        }
-    }
-
-    fn get_type(&self) -> BehaviorType {
-        BehaviorType::Patrol
-    }
-
-    fn reset(&mut self) {
-        self.target = None;
-        self.path.clear();
-        self.last_cache_key = None;
     }
 }
 
@@ -835,6 +815,113 @@ impl BehaviorNode for PatrolAction {
     }
 }
 
+pub struct CautiousPatrolAction {
+    waypoints: Vec<Position>,
+    current_waypoint: usize,
+    path: Vec<Position>,
+    looping: bool,
+    last_cache_key: Option<String>,
+    move_skip_counter: usize,
+}
+
+impl CautiousPatrolAction {
+    pub fn new(waypoints: Vec<Position>, looping: bool) -> Box<Self> {
+        Box::new(Self {
+            waypoints,
+            current_waypoint: 0,
+            path: Vec::new(),
+            looping,
+            last_cache_key: None,
+            move_skip_counter: 0,
+        })
+    }
+}
+
+impl BehaviorNode for CautiousPatrolAction {
+    fn tick(&mut self, context: &mut BehaviorContext) -> NodeStatus {
+        if !context.near_suspicious_point {
+            return NodeStatus::Failure;
+        }
+
+        self.move_skip_counter += 1;
+        if self.move_skip_counter < 2 {
+            return NodeStatus::Running;
+        }
+        self.move_skip_counter = 0;
+
+        if self.waypoints.is_empty() {
+            if let Some(suspicious_pos) = context.nearest_suspicious_position {
+                if context.npc_position.distance_to(&suspicious_pos) < 2.0 {
+                    context.near_suspicious_point = false;
+                    return NodeStatus::Success;
+                }
+
+                let cache_key = BehaviorContext::cache_key_normal(&context.npc_position, &suspicious_pos);
+                if self.path.is_empty() || self.last_cache_key.as_ref() != Some(&cache_key) {
+                    if let Some(cached_path) = context.request_normal_path(context.npc_position, suspicious_pos) {
+                        self.path = cached_path;
+                        self.last_cache_key = Some(cache_key);
+                    } else {
+                        return NodeStatus::Running;
+                    }
+                }
+
+                context.current_path = self.path.clone();
+
+                if let Some(next_step) = get_next_step(&self.path, &context.npc_position) {
+                    context.npc_position = next_step;
+                }
+                return NodeStatus::Running;
+            }
+            return NodeStatus::Failure;
+        }
+
+        let target = self.waypoints[self.current_waypoint];
+
+        if context.npc_position == target {
+            self.current_waypoint += 1;
+            if self.current_waypoint >= self.waypoints.len() {
+                if self.looping {
+                    self.current_waypoint = 0;
+                } else {
+                    return NodeStatus::Success;
+                }
+            }
+            self.path.clear();
+            self.last_cache_key = None;
+        }
+
+        let cache_key = BehaviorContext::cache_key_normal(&context.npc_position, &target);
+        if self.path.is_empty() || self.last_cache_key.as_ref() != Some(&cache_key) {
+            if let Some(cached_path) = context.request_normal_path(context.npc_position, target) {
+                self.path = cached_path;
+                self.last_cache_key = Some(cache_key);
+            } else {
+                return NodeStatus::Running;
+            }
+        }
+
+        context.current_path = self.path.clone();
+
+        if let Some(next_step) = get_next_step(&self.path, &context.npc_position) {
+            context.npc_position = next_step;
+        }
+
+        NodeStatus::Running
+    }
+
+    fn get_type(&self) -> BehaviorType {
+        BehaviorType::Cautious
+    }
+
+    fn reset(&mut self) {
+        self.current_waypoint = 0;
+        self.path.clear();
+        self.last_cache_key = None;
+        self.move_skip_counter = 0;
+    }
+}
+
 pub struct InvestigateAction {
     target: Option<Position>,
     path: Vec<Position>,
@@ -959,10 +1046,16 @@ pub fn create_patrol_behavior_tree(waypoints: Vec<Position>) -> Box<dyn Behavior
 }
 
 pub fn create_full_behavior_tree(waypoints: Vec<Position>) -> Box<dyn BehaviorNode + Send + Sync> {
+    let cautious_waypoints = waypoints.clone();
+
     let root = Selector::new(vec![
         Box::new(Sequence::new(vec![
             HasTargetCondition::new(),
             create_combat_behavior_tree(),
+        ])),
+        Box::new(Sequence::new(vec![
+            IsNearSuspiciousPointCondition::new(),
+            CautiousPatrolAction::new(cautious_waypoints, true),
         ])),
         create_patrol_behavior_tree(waypoints),
         IdleAction::new(),

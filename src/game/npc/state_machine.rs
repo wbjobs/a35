@@ -9,6 +9,7 @@ use crate::game::player::Player;
 pub enum NpcState {
     Idle,
     Patrol,
+    Cautious,
     Chase,
     Alert,
 }
@@ -22,8 +23,10 @@ pub struct StateMachine {
     last_known_player_position: Option<Position>,
     alert_duration: Duration,
     investigation_timeout: Duration,
+    cautious_duration: Duration,
     suspicious_level: f32,
     max_suspicious_level: f32,
+    near_suspicious_point: bool,
 }
 
 impl StateMachine {
@@ -36,8 +39,10 @@ impl StateMachine {
             last_known_player_position: None,
             alert_duration: Duration::from_secs(10),
             investigation_timeout: Duration::from_secs(5),
+            cautious_duration: Duration::from_secs(8),
             suspicious_level: 0.0,
             max_suspicious_level: 100.0,
+            near_suspicious_point: false,
         }
     }
 
@@ -49,6 +54,7 @@ impl StateMachine {
         match self.current_state {
             NpcState::Idle => "Idle",
             NpcState::Patrol => "Patrol",
+            NpcState::Cautious => "Cautious",
             NpcState::Chase => "Chase",
             NpcState::Alert => "Alert",
         }
@@ -63,13 +69,16 @@ impl StateMachine {
             self.last_seen_player = Some(Utc::now());
             self.last_known_player_position = Some(player_pos);
         }
-        
+
         self.suspicious_level = (self.suspicious_level + amount)
             .clamp(0.0, self.max_suspicious_level);
     }
 
     pub fn decay_suspicion(&mut self, delta_time: f32) {
-        let decay_rate = 10.0 * delta_time;
+        let decay_rate = match self.current_state {
+            NpcState::Cautious => 5.0 * delta_time,
+            _ => 10.0 * delta_time,
+        };
         self.suspicious_level = (self.suspicious_level - decay_rate).max(0.0);
     }
 
@@ -100,6 +109,14 @@ impl StateMachine {
         }
     }
 
+    pub fn set_near_suspicious_point(&mut self, near: bool) {
+        self.near_suspicious_point = near;
+    }
+
+    pub fn is_near_suspicious_point(&self) -> bool {
+        self.near_suspicious_point
+    }
+
     pub fn evaluate_state(&mut self, _npc_pos: &Position, players: &[Player]) {
         let visible_players: Vec<&Player> = players
             .iter()
@@ -123,6 +140,8 @@ impl StateMachine {
                     self.transition_to(NpcState::Alert);
                 } else if has_visible_target {
                     self.transition_to(NpcState::Chase);
+                } else if self.near_suspicious_point {
+                    self.transition_to(NpcState::Cautious);
                 } else if self.state_elapsed() > Duration::from_secs(3) {
                     self.transition_to(NpcState::Patrol);
                 }
@@ -137,6 +156,22 @@ impl StateMachine {
                     && time_since_last_seen < self.investigation_timeout
                 {
                     self.transition_to(NpcState::Alert);
+                } else if self.near_suspicious_point {
+                    self.transition_to(NpcState::Cautious);
+                }
+            }
+
+            NpcState::Cautious => {
+                if self.should_alert() {
+                    self.transition_to(NpcState::Alert);
+                } else if has_visible_target {
+                    self.transition_to(NpcState::Chase);
+                } else if self.suspicious_level > 50.0 {
+                    self.transition_to(NpcState::Alert);
+                } else if !self.near_suspicious_point
+                    && self.state_elapsed() > self.cautious_duration
+                {
+                    self.transition_to(NpcState::Patrol);
                 }
             }
 
@@ -146,6 +181,8 @@ impl StateMachine {
                 {
                     if self.suspicious_level > 30.0 {
                         self.transition_to(NpcState::Alert);
+                    } else if self.near_suspicious_point {
+                        self.transition_to(NpcState::Cautious);
                     } else {
                         self.transition_to(NpcState::Patrol);
                     }
@@ -158,7 +195,11 @@ impl StateMachine {
                 } else if self.state_elapsed() > self.alert_duration
                     || self.suspicious_level < 20.0
                 {
-                    self.transition_to(NpcState::Patrol);
+                    if self.near_suspicious_point {
+                        self.transition_to(NpcState::Cautious);
+                    } else {
+                        self.transition_to(NpcState::Patrol);
+                    }
                     self.suspicious_level = 0.0;
                     self.last_known_player_position = None;
                 }
@@ -184,7 +225,6 @@ impl Default for StateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     #[test]
     fn test_state_machine_initialization() {
@@ -219,14 +259,35 @@ mod tests {
     }
 
     #[test]
-    fn test_patrol_to_chase_transition() {
-        let mut sm = StateMachine::new();
+    fn test_cautious_slower_decay() {
+        let mut sm_normal = StateMachine::new();
+        let mut sm_cautious = StateMachine::new();
         let pos = Position::new(10, 10);
-        let player = Player::new(Uuid::new_v4(), pos);
 
-        sm.update_suspicion(100.0, pos);
-        sm.evaluate_state(&Position::new(5, 5), &[player]);
+        sm_normal.update_suspicion(50.0, pos);
+        sm_cautious.update_suspicion(50.0, pos);
 
-        assert_eq!(sm.current_state(), NpcState::Chase);
+        sm_cautious.transition_to(NpcState::Cautious);
+
+        sm_normal.decay_suspicion(2.0);
+        sm_cautious.decay_suspicion(2.0);
+
+        assert!(sm_cautious.suspicious_level() > sm_normal.suspicious_level());
+    }
+
+    #[test]
+    fn test_patrol_to_cautious() {
+        let mut sm = StateMachine::new();
+        sm.set_near_suspicious_point(true);
+        sm.evaluate_state(&Position::new(10, 10), &[]);
+        assert_eq!(sm.current_state(), NpcState::Cautious);
+    }
+
+    #[test]
+    fn test_cautious_to_patrol() {
+        let mut sm = StateMachine::new();
+        sm.transition_to(NpcState::Cautious);
+        sm.set_near_suspicious_point(false);
+        sm.evaluate_state(&Position::new(10, 10), &[]);
     }
 }

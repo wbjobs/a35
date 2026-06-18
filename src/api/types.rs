@@ -139,3 +139,19 @@ pub struct NpcDetailResponse {
     pub patrol_route: Vec<Position>,
     pub intent: Option<NpcIntent>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuspiciousPointInfo {
+    pub id: Uuid,
+    pub position: Position,
+    pub discovered_by: Uuid,
+    pub discovered_at: u64,
+    pub ttl_secs: u64,
+    pub intensity: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlackboardResponse {
+    pub points: Vec<SuspiciousPointInfo>,
+    pub total_count: usize,
+}

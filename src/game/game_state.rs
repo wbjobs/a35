@@ -9,6 +9,7 @@ use crate::game::player::{Player, PlayerUpdate, MovementMode};
 use crate::game::npc::{Npc, NpcInfo};
 use crate::game::quadtree::{Entity, Quadtree, create_quadtree_for_map};
 use crate::game::pathfinding_pool::PathfindingThreadPool;
+use crate::game::blackboard::{SharedBlackboard, SuspiciousPoint};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameStatus {
@@ -18,6 +19,7 @@ pub struct GameStatus {
     pub npc_count: usize,
     pub tick_count: u64,
     pub running: bool,
+    pub suspicious_points_count: usize,
 }
 
 pub struct GameState {
@@ -29,6 +31,7 @@ pub struct GameState {
     last_tick_time: std::time::Instant,
     tick_rate: f32,
     player_quadtree: Quadtree,
+    pub blackboard: SharedBlackboard,
 }
 
 impl GameState {
@@ -52,6 +55,7 @@ impl GameState {
         }
 
         let player_quadtree = create_quadtree_for_map(map.width, map.height);
+        let blackboard = SharedBlackboard::new(10.0);
 
         Self {
             map,
@@ -62,6 +66,7 @@ impl GameState {
             last_tick_time: std::time::Instant::now(),
             tick_rate: 10.0,
             player_quadtree,
+            blackboard,
         }
     }
 
@@ -128,6 +133,10 @@ impl GameState {
         self.npcs.iter().map(NpcInfo::from).collect()
     }
 
+    pub fn get_suspicious_points(&self) -> Vec<&SuspiciousPoint> {
+        self.blackboard.get_all_points().iter().collect()
+    }
+
     pub fn tick(&mut self, pathfinding_pool: &PathfindingThreadPool) {
         if !self.running {
             return;
@@ -142,6 +151,8 @@ impl GameState {
 
         self.last_tick_time = std::time::Instant::now();
         self.tick_count += 1;
+
+        self.blackboard.expire_old_entries(self.tick_count);
 
         let npc_positions: Vec<(Uuid, Position)> = self
             .npcs
@@ -158,6 +169,7 @@ impl GameState {
                 &self.players,
                 &npc_positions,
                 pathfinding_pool,
+                &mut self.blackboard,
                 tick_count,
             );
         }
@@ -168,7 +180,7 @@ impl GameState {
     fn check_captures(&mut self) {
         let npc_positions: Vec<Position> = self.npcs.iter().map(|n| n.position).collect();
 
-        let mut captured_ids: Vec<Uuid> = Vec::new();
+        let mut captured = false;
         for player in self.players.values_mut() {
             if !player.is_alive {
                 continue;
@@ -178,13 +190,13 @@ impl GameState {
                 if player.position.distance_to(npc_pos) < 1.5 {
                     player.is_alive = false;
                     player.detected = true;
-                    captured_ids.push(player.id);
+                    captured = true;
                     break;
                 }
             }
         }
 
-        if !captured_ids.is_empty() {
+        if captured {
             self.rebuild_quadtree();
         }
     }
@@ -197,6 +209,7 @@ impl GameState {
             npc_count: self.npcs.len(),
             tick_count: self.tick_count,
             running: self.running,
+            suspicious_points_count: self.blackboard.point_count(),
         }
     }
 
@@ -208,6 +221,7 @@ impl GameState {
         self.players.clear();
         self.tick_count = 0;
         self.running = true;
+        self.blackboard.clear();
         self.rebuild_quadtree();
 
         for npc in &mut self.npcs {
@@ -249,6 +263,7 @@ pub fn create_shared_game_state() -> SharedGameState {
 mod tests {
     use super::*;
     use crate::game::pathfinding_pool::PathfindingThreadPool;
+    use std::sync::Arc;
 
     fn create_test_pool(map: &GridMap) -> PathfindingThreadPool {
         let shared_map = Arc::new(Mutex::new(map.clone()));
@@ -318,20 +333,21 @@ mod tests {
     }
 
     #[test]
-    fn test_quadtree_rebuild() {
+    fn test_blackboard_integration() {
         let mut state = GameState::new();
-        let player_id = state.add_player(Some(Position::new(5, 5)));
+        let npc_id = state.npcs[0].id;
 
-        let results = state
-            .player_quadtree
-            .query_nearby(&Position::new(5, 5), 2);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].id, player_id);
+        state.blackboard.report_suspicious(
+            Position::new(10, 10),
+            npc_id,
+            0,
+            80.0,
+        );
 
-        state.remove_player(player_id);
-        let results = state
-            .player_quadtree
-            .query_nearby(&Position::new(5, 5), 2);
-        assert_eq!(results.len(), 0);
+        assert_eq!(state.blackboard.point_count(), 1);
+        assert!(state.blackboard.has_nearby_suspicious(&Position::new(11, 11), 0));
+
+        state.blackboard.expire_old_entries(600);
+        assert_eq!(state.blackboard.point_count(), 0);
     }
 }

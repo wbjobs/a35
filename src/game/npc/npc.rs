@@ -10,6 +10,7 @@ use crate::game::npc::behavior_tree::{
     BehaviorContext, BehaviorNode, BehaviorType, create_full_behavior_tree,
 };
 use crate::game::pathfinding_pool::{PathResult, PathfindingThreadPool};
+use crate::game::blackboard::SharedBlackboard;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NpcIntent {
@@ -19,6 +20,8 @@ pub struct NpcIntent {
     pub current_path: Vec<Position>,
     pub is_flanker: bool,
     pub flank_partner: Option<Uuid>,
+    pub near_suspicious_point: bool,
+    pub blackboard_reports_count: usize,
 }
 
 pub struct Npc {
@@ -127,6 +130,7 @@ impl Npc {
         all_players: &HashMap<Uuid, Player>,
         all_npcs: &[(Uuid, Position)],
         pathfinding_pool: &PathfindingThreadPool,
+        blackboard: &mut SharedBlackboard,
         tick_count: u64,
     ) {
         let nearby_entities = quadtree.query_nearby(&self.position, self.view_distance + 5);
@@ -136,19 +140,42 @@ impl Npc {
             .cloned()
             .collect();
 
+        let mut saw_player = false;
         for player in &nearby_players {
             let detection = self.detection_amount(player, map);
             if detection > 0.0 {
                 self.state_machine
                     .update_suspicion(detection * delta_time, player.position);
+                if self.can_see_player(player, map) {
+                    saw_player = true;
+                    blackboard.report_suspicious(
+                        player.position,
+                        self.id,
+                        tick_count,
+                        detection * delta_time,
+                    );
+                }
+            }
+        }
+
+        let nearby_suspicious = blackboard.get_nearby_suspicious(&self.position, tick_count);
+        self.state_machine
+            .set_near_suspicious_point(!nearby_suspicious.is_empty());
+
+        if nearby_suspicious.is_empty() {
+            let bb_intensity: f32 = nearby_suspicious
+                .iter()
+                .map(|p| p.decayed_intensity(tick_count, 10.0))
+                .sum();
+            if bb_intensity > 20.0 {
+                self.state_machine
+                    .update_suspicion(bb_intensity * delta_time * 0.3, self.position);
             }
         }
 
         self.state_machine.decay_suspicion(delta_time);
 
-        let has_visible_player = nearby_players.iter().any(|p| self.can_see_player(p, map));
-
-        if !has_visible_player {
+        if !saw_player {
             if let Some(last_pos) = self.state_machine.last_known_player_position() {
                 let fake_player = Player::new(Uuid::new_v4(), last_pos);
                 self.state_machine
@@ -163,13 +190,21 @@ impl Npc {
             self.handle_path_result(result);
         }
 
-        let can_move =
-            self.last_move_time.elapsed().as_secs_f32() >= self.move_cooldown / self.speed;
+        let can_move = match self.state_machine.current_state() {
+            NpcState::Cautious => {
+                self.last_move_time.elapsed().as_secs_f32() >= (self.move_cooldown / self.speed) * 2.0
+            }
+            _ => {
+                self.last_move_time.elapsed().as_secs_f32() >= self.move_cooldown / self.speed
+            }
+        };
 
         if can_move {
             let mut context =
                 self.create_behavior_context(map, &nearby_players, all_npcs, tick_count);
             self.apply_path_cache_to_context(&mut context);
+
+            context.set_blackboard_data(&nearby_suspicious, 10.0);
 
             let _status = self.behavior_tree.tick(&mut context);
 
@@ -191,6 +226,8 @@ impl Npc {
                 current_path: context.current_path,
                 is_flanker: context.is_flanker,
                 flank_partner: context.flank_partner,
+                near_suspicious_point: context.near_suspicious_point,
+                blackboard_reports_count: context.blackboard_reports.len(),
             });
         }
     }
@@ -239,10 +276,9 @@ impl Npc {
         map: &GridMap,
         players: &[Player],
         all_npcs: &[(Uuid, Position)],
-        tick_count: u64,
+        _tick_count: u64,
     ) -> BehaviorContext {
         let mut context = BehaviorContext::new(self.id, self.position, map.clone());
-        context.set_timestamp(tick_count);
 
         context.players = players.to_vec();
 

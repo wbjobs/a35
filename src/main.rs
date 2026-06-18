@@ -17,6 +17,7 @@ async fn main() {
     println!("   潜入类游戏服务端 - NPC AI 系统");
     println!("   基于状态机 + 行为树的战术决策");
     println!("   [优化] 异步寻路线程池 + 四叉树空间划分");
+    println!("   [新] 协同记忆黑板 - NPC可疑点共享 + TTL过期");
     println!("========================================");
     println!();
 
@@ -80,6 +81,7 @@ async fn main() {
     println!("  GET  /api/npcs            - 获取所有NPC意图");
     println!("  GET  /api/npcs/:id        - 获取单个NPC意图");
     println!("  GET  /api/npcs/:id/detail - 获取单个NPC详情");
+    println!("  GET  /api/blackboard      - 查询可疑点共享黑板");
     println!("  POST /api/control/run     - 开始/暂停游戏");
     println!("  POST /api/control/reset   - 重置游戏");
     println!();
@@ -87,6 +89,7 @@ async fn main() {
     println!("  - 异步A*寻路线程池 ({} 线程)", num_workers);
     println!("  - 四叉树玩家空间查询");
     println!("  - 路径缓存 (每NPC最多32条)");
+    println!("  - 协同记忆黑板 (TTL 60秒自动过期)");
     println!();
 
     axum::serve(listener, app)

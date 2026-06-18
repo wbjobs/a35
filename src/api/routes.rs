@@ -24,6 +24,7 @@ pub fn create_router(game_state: SharedGameState) -> Router {
         .route("/api/npcs", get(get_all_npcs_intent))
         .route("/api/npcs/:id", get(get_npc_intent))
         .route("/api/npcs/:id/detail", get(get_npc_detail))
+        .route("/api/blackboard", get(get_blackboard))
         .route("/api/control/run", post(set_running))
         .route("/api/control/reset", post(reset_game))
         .with_state(game_state)
@@ -254,6 +255,31 @@ async fn get_npc_detail(
             (StatusCode::NOT_FOUND, Json(response))
         }
     }
+}
+
+#[axum::debug_handler]
+async fn get_blackboard(
+    State(state): State<SharedGameState>,
+) -> impl IntoResponse {
+    let game = state.lock();
+    let points: Vec<SuspiciousPointInfo> = game
+        .get_suspicious_points()
+        .into_iter()
+        .map(|p| SuspiciousPointInfo {
+            id: p.id,
+            position: p.position,
+            discovered_by: p.discovered_by,
+            discovered_at: p.discovered_at,
+            ttl_secs: p.ttl_secs,
+            intensity: p.intensity,
+        })
+        .collect();
+
+    let response = ApiResponse::success(BlackboardResponse {
+        points,
+        total_count: game.blackboard.point_count(),
+    });
+    (StatusCode::OK, Json(response))
 }
 
 #[axum::debug_handler]
