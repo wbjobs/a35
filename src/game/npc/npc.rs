@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::game::map::{GridMap, Position, PatrolRoute};
 use crate::game::player::Player;
+use crate::game::quadtree::{Entity, Quadtree};
 use crate::game::npc::state_machine::{StateMachine, NpcState};
 use crate::game::npc::behavior_tree::{
     BehaviorContext, BehaviorNode, BehaviorType, create_full_behavior_tree,
 };
+use crate::game::pathfinding_pool::{PathResult, PathfindingThreadPool};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NpcIntent {
@@ -31,6 +34,8 @@ pub struct Npc {
     pub speed: f32,
     pub move_cooldown: f32,
     pub last_move_time: std::time::Instant,
+    pending_path_request: Option<Uuid>,
+    path_cache: HashMap<String, Vec<Position>>,
 }
 
 impl Npc {
@@ -57,6 +62,8 @@ impl Npc {
             speed: 1.0,
             move_cooldown: 0.5,
             last_move_time: std::time::Instant::now(),
+            pending_path_request: None,
+            path_cache: HashMap::new(),
         }
     }
 
@@ -95,44 +102,87 @@ impl Npc {
         }
     }
 
-    pub fn update(
+    fn query_nearby_players<'a>(
+        &self,
+        player_ids: &[Entity],
+        all_players: &'a HashMap<Uuid, Player>,
+        map: &GridMap,
+    ) -> Vec<&'a Player> {
+        player_ids
+            .iter()
+            .filter_map(|e| all_players.get(&e.id))
+            .filter(|p| {
+                let dist = self.position.distance_to(&p.position);
+                dist <= (self.view_distance as f32 + 5.0) || dist <= self.hearing_range + 5.0
+            })
+            .filter(|p| self.can_see_player(p, map) || self.can_hear_player(p))
+            .collect()
+    }
+
+    pub fn update_with_quadtree(
         &mut self,
         delta_time: f32,
         map: &GridMap,
-        players: &[Player],
+        quadtree: &Quadtree,
+        all_players: &HashMap<Uuid, Player>,
         all_npcs: &[(Uuid, Position)],
+        pathfinding_pool: &PathfindingThreadPool,
+        tick_count: u64,
     ) {
-        for player in players {
+        let nearby_entities = quadtree.query_nearby(&self.position, self.view_distance + 5);
+        let nearby_players: Vec<Player> = self
+            .query_nearby_players(&nearby_entities, all_players, map)
+            .into_iter()
+            .cloned()
+            .collect();
+
+        for player in &nearby_players {
             let detection = self.detection_amount(player, map);
             if detection > 0.0 {
-                self.state_machine.update_suspicion(detection * delta_time, player.position);
+                self.state_machine
+                    .update_suspicion(detection * delta_time, player.position);
             }
         }
 
         self.state_machine.decay_suspicion(delta_time);
 
-        let has_visible_player = players
-            .iter()
-            .any(|p| p.is_alive && self.can_see_player(p, map));
+        let has_visible_player = nearby_players.iter().any(|p| self.can_see_player(p, map));
 
         if !has_visible_player {
             if let Some(last_pos) = self.state_machine.last_known_player_position() {
                 let fake_player = Player::new(Uuid::new_v4(), last_pos);
-                self.state_machine.evaluate_state(&self.position, &[fake_player]);
+                self.state_machine
+                    .evaluate_state(&self.position, &[fake_player]);
             }
         } else {
-            self.state_machine.evaluate_state(&self.position, players);
+            self.state_machine
+                .evaluate_state(&self.position, &nearby_players);
         }
 
-        let can_move = self.last_move_time.elapsed().as_secs_f32() >= self.move_cooldown / self.speed;
+        if let Some(result) = pathfinding_pool.get_and_clear_result(&self.id) {
+            self.handle_path_result(result);
+        }
+
+        let can_move =
+            self.last_move_time.elapsed().as_secs_f32() >= self.move_cooldown / self.speed;
 
         if can_move {
-            let mut context = self.create_behavior_context(map, players, all_npcs);
+            let mut context =
+                self.create_behavior_context(map, &nearby_players, all_npcs, tick_count);
+            self.apply_path_cache_to_context(&mut context);
 
             let _status = self.behavior_tree.tick(&mut context);
 
             self.position = context.npc_position;
             self.last_move_time = std::time::Instant::now();
+
+            self.collect_path_cache_from_context(&context);
+
+            let requests = context.take_path_requests();
+            for req in requests {
+                self.pending_path_request = Some(req.request_id);
+                pathfinding_pool.submit_request(req);
+            }
 
             self.current_intent = Some(NpcIntent {
                 behavior: self.behavior_tree.get_type(),
@@ -145,13 +195,54 @@ impl Npc {
         }
     }
 
+    fn handle_path_result(&mut self, result: PathResult) {
+        self.pending_path_request = None;
+        if let Some(path) = result.path {
+            if !path.is_empty() {
+                let key = match &path[..] {
+                    [start, rest @ ..] if !rest.is_empty() => {
+                        BehaviorContext::cache_key_normal(start, rest.last().unwrap())
+                    }
+                    _ => return,
+                };
+                if self.path_cache.len() > 32 {
+                    if let Some(old_key) = self.path_cache.keys().next().cloned() {
+                        self.path_cache.remove(&old_key);
+                    }
+                }
+                self.path_cache.insert(key, path);
+            }
+        }
+    }
+
+    fn apply_path_cache_to_context(&self, context: &mut BehaviorContext) {
+        for (k, v) in &self.path_cache {
+            context.store_cached_path(k.clone(), v.clone());
+        }
+    }
+
+    fn collect_path_cache_from_context(&mut self, context: &BehaviorContext) {
+        for (k, v) in &context.cached_paths {
+            if !self.path_cache.contains_key(k) {
+                if self.path_cache.len() > 32 {
+                    if let Some(old_key) = self.path_cache.keys().next().cloned() {
+                        self.path_cache.remove(&old_key);
+                    }
+                }
+                self.path_cache.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
     fn create_behavior_context(
         &self,
         map: &GridMap,
         players: &[Player],
         all_npcs: &[(Uuid, Position)],
+        tick_count: u64,
     ) -> BehaviorContext {
         let mut context = BehaviorContext::new(self.id, self.position, map.clone());
+        context.set_timestamp(tick_count);
 
         context.players = players.to_vec();
 
@@ -164,9 +255,7 @@ impl Npc {
 
         if self.state_machine.is_in_combat() {
             if let Some(last_pos) = self.state_machine.last_known_player_position() {
-                if let Some(player) = players
-                    .iter()
-                    .find(|p| p.is_alive && p.position == last_pos)
+                if let Some(player) = players.iter().find(|p| p.is_alive && p.position == last_pos)
                 {
                     context.target_player = Some(player.id);
                 } else {

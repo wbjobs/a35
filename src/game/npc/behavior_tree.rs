@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::game::map::{GridMap, Position};
+use crate::game::pathfinding::get_next_step;
 use crate::game::player::Player;
-use crate::game::pathfinding::{find_path, find_flank_path, get_next_step};
+use crate::game::pathfinding_pool::PathRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeStatus {
@@ -36,6 +38,12 @@ impl BehaviorType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPathRequest {
+    pub request_id: Uuid,
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BehaviorContext {
     pub npc_id: Uuid,
     pub npc_position: Position,
@@ -46,6 +54,10 @@ pub struct BehaviorContext {
     pub current_path: Vec<Position>,
     pub flank_partner: Option<Uuid>,
     pub is_flanker: bool,
+    pub pending_path_request: Option<PendingPathRequest>,
+    pub path_requests: Vec<PathRequest>,
+    pub cached_paths: HashMap<String, Vec<Position>>,
+    pub current_timestamp: u64,
 }
 
 impl BehaviorContext {
@@ -60,7 +72,94 @@ impl BehaviorContext {
             current_path: Vec::new(),
             flank_partner: None,
             is_flanker: false,
+            pending_path_request: None,
+            path_requests: Vec::new(),
+            cached_paths: HashMap::new(),
+            current_timestamp: 0,
         }
+    }
+
+    pub fn set_timestamp(&mut self, ts: u64) {
+        self.current_timestamp = ts;
+    }
+
+    pub fn cache_key_normal(start: &Position, goal: &Position) -> String {
+        format!("n_{}_{}_{}_{}", start.x, start.y, goal.x, goal.y)
+    }
+
+    pub fn cache_key_flank(npc: &Position, player: &Position, ally: &Position) -> String {
+        format!(
+            "f_{}_{}_{}_{}_{}_{}",
+            npc.x, npc.y, player.x, player.y, ally.x, ally.y
+        )
+    }
+
+    pub fn get_cached_path(&self, key: &str) -> Option<&Vec<Position>> {
+        self.cached_paths.get(key)
+    }
+
+    pub fn store_cached_path(&mut self, key: String, path: Vec<Position>) {
+        if self.cached_paths.len() > 32 {
+            if let Some(old_key) = self.cached_paths.keys().next().cloned() {
+                self.cached_paths.remove(&old_key);
+            }
+        }
+        self.cached_paths.insert(key, path);
+    }
+
+    pub fn request_normal_path(&mut self, start: Position, goal: Position) -> Option<Vec<Position>> {
+        let key = Self::cache_key_normal(&start, &goal);
+        let cached = self.cached_paths.get(&key).cloned();
+        if cached.is_some() {
+            return cached;
+        }
+
+        if self.pending_path_request.is_none() {
+            let request = PathRequest::new_normal(self.npc_id, start, goal, self.current_timestamp);
+            self.pending_path_request = Some(PendingPathRequest {
+                request_id: request.request_id,
+                timestamp: self.current_timestamp,
+            });
+            self.path_requests.push(request);
+        }
+        None
+    }
+
+    pub fn request_flank_path(
+        &mut self,
+        npc_pos: Position,
+        player_pos: Position,
+        flanker_pos: Position,
+    ) -> Option<Vec<Position>> {
+        let key = Self::cache_key_flank(&npc_pos, &player_pos, &flanker_pos);
+        let cached = self.cached_paths.get(&key).cloned();
+        if cached.is_some() {
+            return cached;
+        }
+
+        if self.pending_path_request.is_none() {
+            let request = PathRequest::new_flank(
+                self.npc_id,
+                npc_pos,
+                player_pos,
+                flanker_pos,
+                self.current_timestamp,
+            );
+            self.pending_path_request = Some(PendingPathRequest {
+                request_id: request.request_id,
+                timestamp: self.current_timestamp,
+            });
+            self.path_requests.push(request);
+        }
+        None
+    }
+
+    pub fn clear_pending_request(&mut self) {
+        self.pending_path_request = None;
+    }
+
+    pub fn take_path_requests(&mut self) -> Vec<PathRequest> {
+        std::mem::take(&mut self.path_requests)
     }
 
     pub fn find_closest_player(&self) -> Option<&Player> {
@@ -436,7 +535,7 @@ impl BehaviorNode for IsFlankerCondition {
 pub struct MoveToTargetAction {
     target: Option<Position>,
     path: Vec<Position>,
-    need_repath: bool,
+    last_cache_key: Option<String>,
 }
 
 impl MoveToTargetAction {
@@ -444,13 +543,14 @@ impl MoveToTargetAction {
         Box::new(Self {
             target: None,
             path: Vec::new(),
-            need_repath: true,
+            last_cache_key: None,
         })
     }
 
     pub fn set_target(&mut self, target: Position) {
         self.target = Some(target);
-        self.need_repath = true;
+        self.path.clear();
+        self.last_cache_key = None;
     }
 }
 
@@ -465,12 +565,15 @@ impl BehaviorNode for MoveToTargetAction {
             return NodeStatus::Success;
         }
 
-        if self.need_repath || self.path.is_empty() {
-            if let Some(path) = find_path(&context.map, &context.npc_position, &target) {
-                self.path = path;
-                self.need_repath = false;
+        let cache_key = BehaviorContext::cache_key_normal(&context.npc_position, &target);
+        let need_repath = self.last_cache_key.as_ref() != Some(&cache_key) || self.path.is_empty();
+
+        if need_repath {
+            if let Some(cached_path) = context.request_normal_path(context.npc_position, target) {
+                self.path = cached_path;
+                self.last_cache_key = Some(cache_key);
             } else {
-                return NodeStatus::Failure;
+                return NodeStatus::Running;
             }
         }
 
@@ -491,13 +594,14 @@ impl BehaviorNode for MoveToTargetAction {
     fn reset(&mut self) {
         self.target = None;
         self.path.clear();
-        self.need_repath = true;
+        self.last_cache_key = None;
     }
 }
 
 pub struct ChaseAction {
     path: Vec<Position>,
     last_player_pos: Option<Position>,
+    last_cache_key: Option<String>,
 }
 
 impl ChaseAction {
@@ -505,6 +609,7 @@ impl ChaseAction {
         Box::new(Self {
             path: Vec::new(),
             last_player_pos: None,
+            last_cache_key: None,
         })
     }
 }
@@ -516,27 +621,31 @@ impl BehaviorNode for ChaseAction {
             None => return NodeStatus::Failure,
         };
 
-        let player = match context
+        let player_pos = match context
             .players
             .iter()
             .find(|p| p.id == target_id && p.is_alive)
+            .map(|p| p.position)
         {
-            Some(p) => p,
+            Some(pos) => pos,
             None => return NodeStatus::Failure,
         };
 
-        let need_repath = self
-            .last_player_pos
-            .map(|pos| pos != player.position)
-            .unwrap_or(true)
+        let cache_key = BehaviorContext::cache_key_normal(&context.npc_position, &player_pos);
+        let need_repath = self.last_cache_key.as_ref() != Some(&cache_key)
+            || self
+                .last_player_pos
+                .map(|pos| pos != player_pos)
+                .unwrap_or(true)
             || self.path.is_empty();
 
         if need_repath {
-            if let Some(path) = find_path(&context.map, &context.npc_position, &player.position) {
-                self.path = path;
-                self.last_player_pos = Some(player.position);
+            if let Some(cached_path) = context.request_normal_path(context.npc_position, player_pos) {
+                self.path = cached_path;
+                self.last_player_pos = Some(player_pos);
+                self.last_cache_key = Some(cache_key);
             } else {
-                return NodeStatus::Failure;
+                return NodeStatus::Running;
             }
         }
 
@@ -557,12 +666,14 @@ impl BehaviorNode for ChaseAction {
     fn reset(&mut self) {
         self.path.clear();
         self.last_player_pos = None;
+        self.last_cache_key = None;
     }
 }
 
 pub struct FlankAction {
     path: Vec<Position>,
     flank_target: Option<Position>,
+    last_cache_key: Option<String>,
 }
 
 impl FlankAction {
@@ -570,6 +681,7 @@ impl FlankAction {
         Box::new(Self {
             path: Vec::new(),
             flank_target: None,
+            last_cache_key: None,
         })
     }
 }
@@ -581,12 +693,13 @@ impl BehaviorNode for FlankAction {
             None => return NodeStatus::Failure,
         };
 
-        let player = match context
+        let player_pos = match context
             .players
             .iter()
             .find(|p| p.id == target_id && p.is_alive)
+            .map(|p| p.position)
         {
-            Some(p) => p,
+            Some(pos) => pos,
             None => return NodeStatus::Failure,
         };
 
@@ -595,21 +708,27 @@ impl BehaviorNode for FlankAction {
             None => return NodeStatus::Failure,
         };
 
-        let need_repath = self.flank_target.is_none()
+        let cache_key =
+            BehaviorContext::cache_key_flank(&context.npc_position, &player_pos, &ally_pos);
+        let need_repath = self.last_cache_key.as_ref() != Some(&cache_key)
+            || self.flank_target.is_none()
             || self.path.is_empty()
-            || self.flank_target.map(|t| t.distance_to(&player.position) > 3.0).unwrap_or(true);
+            || self
+                .flank_target
+                .map(|t| t.distance_to(&player_pos) > 3.0)
+                .unwrap_or(true);
 
         if need_repath {
-            if let Some(path) = find_flank_path(
-                &context.map,
-                &context.npc_position,
-                &player.position,
-                &ally_pos,
+            if let Some(cached_path) = context.request_flank_path(
+                context.npc_position,
+                player_pos,
+                ally_pos,
             ) {
-                self.flank_target = path.last().copied();
-                self.path = path;
+                self.flank_target = cached_path.last().copied();
+                self.path = cached_path;
+                self.last_cache_key = Some(cache_key);
             } else {
-                return NodeStatus::Failure;
+                return NodeStatus::Running;
             }
         }
 
@@ -630,6 +749,7 @@ impl BehaviorNode for FlankAction {
     fn reset(&mut self) {
         self.path.clear();
         self.flank_target = None;
+        self.last_cache_key = None;
     }
 }
 
@@ -638,6 +758,7 @@ pub struct PatrolAction {
     current_waypoint: usize,
     path: Vec<Position>,
     looping: bool,
+    last_cache_key: Option<String>,
 }
 
 impl PatrolAction {
@@ -647,6 +768,7 @@ impl PatrolAction {
             current_waypoint: 0,
             path: Vec::new(),
             looping,
+            last_cache_key: None,
         })
     }
 }
@@ -669,13 +791,16 @@ impl BehaviorNode for PatrolAction {
                 }
             }
             self.path.clear();
+            self.last_cache_key = None;
         }
 
-        if self.path.is_empty() {
-            if let Some(path) = find_path(&context.map, &context.npc_position, &target) {
-                self.path = path;
+        let cache_key = BehaviorContext::cache_key_normal(&context.npc_position, &target);
+        if self.path.is_empty() || self.last_cache_key.as_ref() != Some(&cache_key) {
+            if let Some(cached_path) = context.request_normal_path(context.npc_position, target) {
+                self.path = cached_path;
+                self.last_cache_key = Some(cache_key);
             } else {
-                return NodeStatus::Failure;
+                return NodeStatus::Running;
             }
         }
 
@@ -694,6 +819,7 @@ impl BehaviorNode for PatrolAction {
                 }
             }
             self.path.clear();
+            self.last_cache_key = None;
             NodeStatus::Running
         }
     }
@@ -705,12 +831,14 @@ impl BehaviorNode for PatrolAction {
     fn reset(&mut self) {
         self.current_waypoint = 0;
         self.path.clear();
+        self.last_cache_key = None;
     }
 }
 
 pub struct InvestigateAction {
     target: Option<Position>,
     path: Vec<Position>,
+    last_cache_key: Option<String>,
 }
 
 impl InvestigateAction {
@@ -718,11 +846,14 @@ impl InvestigateAction {
         Box::new(Self {
             target: None,
             path: Vec::new(),
+            last_cache_key: None,
         })
     }
 
     pub fn set_target(&mut self, target: Position) {
         self.target = Some(target);
+        self.path.clear();
+        self.last_cache_key = None;
     }
 }
 
@@ -737,11 +868,13 @@ impl BehaviorNode for InvestigateAction {
             return NodeStatus::Success;
         }
 
-        if self.path.is_empty() {
-            if let Some(path) = find_path(&context.map, &context.npc_position, &target) {
-                self.path = path;
+        let cache_key = BehaviorContext::cache_key_normal(&context.npc_position, &target);
+        if self.path.is_empty() || self.last_cache_key.as_ref() != Some(&cache_key) {
+            if let Some(cached_path) = context.request_normal_path(context.npc_position, target) {
+                self.path = cached_path;
+                self.last_cache_key = Some(cache_key);
             } else {
-                return NodeStatus::Failure;
+                return NodeStatus::Running;
             }
         }
 
@@ -762,6 +895,7 @@ impl BehaviorNode for InvestigateAction {
     fn reset(&mut self) {
         self.target = None;
         self.path.clear();
+        self.last_cache_key = None;
     }
 }
 

@@ -7,6 +7,8 @@ use uuid::Uuid;
 use crate::game::map::{GridMap, Position, create_default_map, create_default_patrol_routes};
 use crate::game::player::{Player, PlayerUpdate, MovementMode};
 use crate::game::npc::{Npc, NpcInfo};
+use crate::game::quadtree::{Entity, Quadtree, create_quadtree_for_map};
+use crate::game::pathfinding_pool::PathfindingThreadPool;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameStatus {
@@ -26,6 +28,7 @@ pub struct GameState {
     pub running: bool,
     last_tick_time: std::time::Instant,
     tick_rate: f32,
+    player_quadtree: Quadtree,
 }
 
 impl GameState {
@@ -34,9 +37,7 @@ impl GameState {
         let patrol_routes = create_default_patrol_routes();
         let mut npcs = Vec::new();
 
-        let npc_names = [
-            "Alpha", "Bravo", "Charlie", "Delta", "Echo",
-        ];
+        let npc_names = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"];
 
         for (i, (name, route)) in npc_names.iter().zip(patrol_routes.into_iter()).enumerate() {
             let start_pos = route.waypoints[0];
@@ -50,6 +51,8 @@ impl GameState {
             npcs.push(npc);
         }
 
+        let player_quadtree = create_quadtree_for_map(map.width, map.height);
+
         Self {
             map,
             players: HashMap::new(),
@@ -58,7 +61,18 @@ impl GameState {
             running: true,
             last_tick_time: std::time::Instant::now(),
             tick_rate: 10.0,
+            player_quadtree,
         }
+    }
+
+    fn rebuild_quadtree(&mut self) {
+        let entities: Vec<Entity> = self
+            .players
+            .values()
+            .filter(|p| p.is_alive)
+            .map(|p| Entity::new(p.id, p.position))
+            .collect();
+        self.player_quadtree.rebuild_from_entities(&entities);
     }
 
     pub fn add_player(&mut self, start_position: Option<Position>) -> Uuid {
@@ -66,11 +80,13 @@ impl GameState {
         let pos = start_position.unwrap_or_else(|| Position::new(15, 10));
         let player = Player::new(player_id, pos);
         self.players.insert(player_id, player);
+        self.rebuild_quadtree();
         player_id
     }
 
     pub fn remove_player(&mut self, player_id: Uuid) {
         self.players.remove(&player_id);
+        self.rebuild_quadtree();
     }
 
     pub fn update_player(&mut self, update: PlayerUpdate) -> Result<(), String> {
@@ -84,6 +100,7 @@ impl GameState {
         }
 
         player.update_position(update.position, update.movement_mode);
+        self.rebuild_quadtree();
         Ok(())
     }
 
@@ -111,7 +128,7 @@ impl GameState {
         self.npcs.iter().map(NpcInfo::from).collect()
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, pathfinding_pool: &PathfindingThreadPool) {
         if !self.running {
             return;
         }
@@ -132,15 +149,17 @@ impl GameState {
             .map(|n| (n.id, n.position))
             .collect();
 
-        let players: Vec<Player> = self
-            .players
-            .values()
-            .filter(|p| p.is_alive)
-            .cloned()
-            .collect();
-
+        let tick_count = self.tick_count;
         for npc in &mut self.npcs {
-            npc.update(delta_time, &self.map, &players, &npc_positions);
+            npc.update_with_quadtree(
+                delta_time,
+                &self.map,
+                &self.player_quadtree,
+                &self.players,
+                &npc_positions,
+                pathfinding_pool,
+                tick_count,
+            );
         }
 
         self.check_captures();
@@ -149,6 +168,7 @@ impl GameState {
     fn check_captures(&mut self) {
         let npc_positions: Vec<Position> = self.npcs.iter().map(|n| n.position).collect();
 
+        let mut captured_ids: Vec<Uuid> = Vec::new();
         for player in self.players.values_mut() {
             if !player.is_alive {
                 continue;
@@ -158,9 +178,14 @@ impl GameState {
                 if player.position.distance_to(npc_pos) < 1.5 {
                     player.is_alive = false;
                     player.detected = true;
+                    captured_ids.push(player.id);
                     break;
                 }
             }
+        }
+
+        if !captured_ids.is_empty() {
+            self.rebuild_quadtree();
         }
     }
 
@@ -183,6 +208,7 @@ impl GameState {
         self.players.clear();
         self.tick_count = 0;
         self.running = true;
+        self.rebuild_quadtree();
 
         for npc in &mut self.npcs {
             if let Some(start_pos) = npc.patrol_route.waypoints.first() {
@@ -208,6 +234,7 @@ impl GameState {
         player.movement_mode = MovementMode::Walk;
         player.last_update = chrono::Utc::now();
 
+        self.rebuild_quadtree();
         Ok(())
     }
 }
@@ -221,6 +248,12 @@ pub fn create_shared_game_state() -> SharedGameState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::pathfinding_pool::PathfindingThreadPool;
+
+    fn create_test_pool(map: &GridMap) -> PathfindingThreadPool {
+        let shared_map = Arc::new(Mutex::new(map.clone()));
+        PathfindingThreadPool::new(1, shared_map)
+    }
 
     #[test]
     fn test_game_state_creation() {
@@ -234,10 +267,10 @@ mod tests {
     fn test_add_and_remove_player() {
         let mut state = GameState::new();
         let player_id = state.add_player(None);
-        
+
         assert_eq!(state.players.len(), 1);
         assert!(state.get_player(player_id).is_some());
-        
+
         state.remove_player(player_id);
         assert_eq!(state.players.len(), 0);
     }
@@ -246,16 +279,16 @@ mod tests {
     fn test_player_update() {
         let mut state = GameState::new();
         let player_id = state.add_player(None);
-        
+
         let new_pos = Position::new(10, 10);
         let update = PlayerUpdate {
             player_id,
             position: new_pos,
             movement_mode: MovementMode::Crouch,
         };
-        
+
         assert!(state.update_player(update).is_ok());
-        
+
         let player = state.get_player(player_id).unwrap();
         assert_eq!(player.position, new_pos);
         assert_eq!(player.movement_mode, MovementMode::Crouch);
@@ -264,11 +297,12 @@ mod tests {
     #[test]
     fn test_game_tick() {
         let mut state = GameState::new();
+        let pool = create_test_pool(&state.map);
         let initial_tick = state.tick_count;
-        
+
         state.last_tick_time = std::time::Instant::now() - std::time::Duration::from_secs_f32(0.2);
-        state.tick();
-        
+        state.tick(&pool);
+
         assert_eq!(state.tick_count, initial_tick + 1);
     }
 
@@ -277,9 +311,27 @@ mod tests {
         let state = GameState::new();
         let npc = state.npcs.first().unwrap();
         let info = state.get_npc_info(npc.id).unwrap();
-        
+
         assert_eq!(info.id, npc.id);
         assert_eq!(info.name, npc.name);
         assert_eq!(info.position, npc.position);
+    }
+
+    #[test]
+    fn test_quadtree_rebuild() {
+        let mut state = GameState::new();
+        let player_id = state.add_player(Some(Position::new(5, 5)));
+
+        let results = state
+            .player_quadtree
+            .query_nearby(&Position::new(5, 5), 2);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, player_id);
+
+        state.remove_player(player_id);
+        let results = state
+            .player_quadtree
+            .query_nearby(&Position::new(5, 5), 2);
+        assert_eq!(results.len(), 0);
     }
 }

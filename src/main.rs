@@ -1,8 +1,14 @@
+use std::sync::Arc;
 use std::time::Duration;
+use parking_lot::Mutex;
 use tower_http::cors::{CorsLayer, Any};
 use http::Method;
 
 use stealth_game_server::game::game_state::{create_shared_game_state, SharedGameState};
+use stealth_game_server::game::map::GridMap;
+use stealth_game_server::game::pathfinding_pool::{
+    SharedPathfindingThreadPool, create_pathfinding_thread_pool,
+};
 use stealth_game_server::api::routes::create_router;
 
 #[tokio::main]
@@ -10,10 +16,20 @@ async fn main() {
     println!("========================================");
     println!("   潜入类游戏服务端 - NPC AI 系统");
     println!("   基于状态机 + 行为树的战术决策");
+    println!("   [优化] 异步寻路线程池 + 四叉树空间划分");
     println!("========================================");
     println!();
 
     let game_state = create_shared_game_state();
+
+    let shared_map: Arc<Mutex<GridMap>> = {
+        let game = game_state.lock();
+        Arc::new(Mutex::new(game.map.clone()))
+    };
+
+    let num_workers = num_cpus::get().max(2).min(8);
+    let pathfinding_pool = create_pathfinding_thread_pool(num_workers, shared_map);
+    println!("寻路线程池已启动: {} 个工作线程", num_workers);
 
     {
         let game = game_state.lock();
@@ -23,13 +39,14 @@ async fn main() {
         println!();
 
         for (i, npc) in game.npcs.iter().enumerate() {
-            println!("  NPC #{}: {} 位置: ({}, {})",
+            println!(
+                "  NPC #{}: {} 位置: ({}, {})",
                 i + 1, npc.name, npc.position.x, npc.position.y
             );
         }
     }
 
-    start_game_loop(game_state.clone());
+    start_game_loop(game_state.clone(), pathfinding_pool.clone());
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -42,8 +59,7 @@ async fn main() {
         ])
         .allow_headers(Any);
 
-    let app = create_router(game_state.clone())
-        .layer(cors);
+    let app = create_router(game_state.clone()).layer(cors);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
         .await
@@ -67,19 +83,24 @@ async fn main() {
     println!("  POST /api/control/run     - 开始/暂停游戏");
     println!("  POST /api/control/reset   - 重置游戏");
     println!();
+    println!("性能优化:");
+    println!("  - 异步A*寻路线程池 ({} 线程)", num_workers);
+    println!("  - 四叉树玩家空间查询");
+    println!("  - 路径缓存 (每NPC最多32条)");
+    println!();
 
     axum::serve(listener, app)
         .await
         .expect("Failed to run server");
 }
 
-fn start_game_loop(game_state: SharedGameState) {
+fn start_game_loop(game_state: SharedGameState, pathfinding_pool: SharedPathfindingThreadPool) {
     std::thread::spawn(move || {
         println!("游戏主循环已启动...");
         loop {
             {
                 let mut game = game_state.lock();
-                game.tick();
+                game.tick(&pathfinding_pool);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
