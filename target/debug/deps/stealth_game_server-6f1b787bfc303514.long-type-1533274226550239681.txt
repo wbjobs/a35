@@ -1,0 +1,2 @@
+fn(State<Arc<parking_lot::lock_api::Mutex<parking_lot::RawMutex, GameState>>>) -> impl std::future::Future<Output = impl IntoResponse> {get_all_npcs_intent}
+fn(State<Arc<parking_lot::lock_api::Mutex<parking_lot::RawMutex, GameState>>>) -> impl std::future::Future<Output = impl IntoResponse> {get_all_npcs_intent}: Handler<_, _>

@@ -1,0 +1,2 @@
+fn(State<Arc<parking_lot::lock_api::Mutex<parking_lot::RawMutex, GameState>>>, axum::extract::Path<Uuid>) -> impl std::future::Future<Output = impl IntoResponse> {get_player_info}
+fn(State<Arc<parking_lot::lock_api::Mutex<parking_lot::RawMutex, GameState>>>, axum::extract::Path<Uuid>) -> impl std::future::Future<Output = impl IntoResponse> {get_player_info}: Handler<_, _>

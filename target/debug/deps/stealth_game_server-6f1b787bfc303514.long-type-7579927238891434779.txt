@@ -1,0 +1,2 @@
+fn(State<Arc<parking_lot::lock_api::Mutex<parking_lot::RawMutex, GameState>>>, Json<types::ResetRequest>) -> impl std::future::Future<Output = impl IntoResponse> {reset_game}
+fn(State<Arc<parking_lot::lock_api::Mutex<parking_lot::RawMutex, GameState>>>, Json<types::ResetRequest>) -> impl std::future::Future<Output = impl IntoResponse> {reset_game}: Handler<_, _>
